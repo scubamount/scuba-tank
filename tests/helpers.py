@@ -27,7 +27,8 @@ def by_script(entry, apart=False):
     how = {}
     if apart:
         how = {"creationflags": subprocess.CREATE_NO_WINDOW} if system.WINDOWS else {"start_new_session": True}
-    script = f"import subprocess, sys; subprocess.run(sys.argv[1:], **{how})"
+    # It names its output, because Windows gives none to an engine without a window.
+    script = f"import subprocess, sys; subprocess.run(sys.argv[1:], stdout=sys.stdout, stderr=sys.stderr, **{how})"
     return {**entry, "command": [sys.executable, "-c", script, *entry["command"]]}
 
 
@@ -129,12 +130,18 @@ class ServerCase(unittest.TestCase):
         folder = self.home / "steamapps" / "common" / "Test Game"
         folder.mkdir(parents=True, exist_ok=True)
         program = folder / ("game.exe" if system.WINDOWS else "game")
-        source = os.environ["COMSPEC"] if system.WINDOWS else shutil.which("sleep")
+        # Each of these waits, also under another name. On some Linux systems "sleep" does not run as "game".
+        if system.WINDOWS:
+            source, arguments = os.environ["COMSPEC"], ["cmd", "/k"]
+        elif system.LINUX:
+            source, arguments = shutil.which("bash"), ["game", "-c", "read -r line"]
+        else:
+            source, arguments = shutil.which("sleep"), [str(program), "60"]
         if not program.exists():
             # A Mac does not run a copy of its own programs. Elsewhere only a copy has a path of its own.
             (shutil.copy if system.WINDOWS or system.LINUX else os.symlink)(source, program)
-        arguments = ["cmd", "/k"] if system.WINDOWS else ["sleep" if system.LINUX else str(program), "60"]
-        game = subprocess.Popen(arguments, executable=str(program), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        game = subprocess.Popen(arguments, executable=str(program), stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(game.stdin.close)
         self.addCleanup(self.end, game)
         return game
