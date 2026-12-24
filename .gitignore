@@ -1,0 +1,6 @@
+tank.json
+mode.txt
+mode-*.tmp
+engine.log
+*.gguf
+__pycache__/

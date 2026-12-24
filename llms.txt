@@ -1,0 +1,23 @@
+# Scuba Tank
+
+> A server on the owner's PC that shares one graphics card between local models and games. It loads a model at the first request, unloads it when idle, and takes it off the card when a game starts.
+
+Address: http://127.0.0.1:18265 (the port is in tank.json). No key.
+
+- GET /status: mode, state (empty, loading, ready), model, requests, unloads_in_seconds, refuses (null, or code and reason), models. Loads nothing.
+- GET /v1/models: the names to use as "model". Loads nothing.
+- POST /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/messages, /v1/messages/count_tokens: passed on to the engine. What the engine can not do, it refuses itself.
+
+Rules for an agent:
+
+- The first request after a pause loads the model. Wait for it. Do not send it again.
+- One request runs at a time. The others wait in line.
+- 429 with queue_full: 8 requests wait already (max_waiting in tank.json). Ask again later.
+- 503 with gaming_mode, game_running or cannot_look: the owner needs the card. Stop, and say so. Do not ask again in a loop, and do not change the mode.
+- 503 with engine_failed: the load failed. The reason is in engine.log. The same model is refused for 30 seconds.
+- A stream can end with "event: error" instead of [DONE]. The answer before it is not complete.
+- After an unload the engine reads the whole prompt again.
+
+Commands, in the folder of the repository: python -m scuba_tank add ENGINE MODEL | serve | status | ask TEXT | auto | gaming | agents
+
+More: README.md, docs/engines.md, SECURITY.md

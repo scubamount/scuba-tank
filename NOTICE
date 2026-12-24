@@ -1,0 +1,9 @@
+Scuba Tank
+Copyright 2026 scubamount
+
+This repository holds no code of others. It starts an engine that you install yourself:
+
+- llama.cpp (llama-server), MIT License, https://github.com/ggml-org/llama.cpp
+- NInfer, only if you choose it, Apache License 2.0, https://github.com/iamwavecut/ninfer-all
+
+Every model has a licence of its own. Read it where you get the model.
