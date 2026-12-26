@@ -1,6 +1,6 @@
 # Scuba Tank
 
-> A server on the owner's PC that shares one graphics card between local models and games. It loads a model at the first request, unloads it when idle, and takes it off the card when a game starts.
+> A server on the owner's PC that loads a local model on request and unloads it when idle. In `auto` mode, it unloads the model when it detects a game. In `agents` mode, it ignores games.
 
 Address: http://127.0.0.1:18265 (the port is in tank.json). No key.
 
@@ -12,7 +12,7 @@ Rules for an agent:
 
 - The first request after a pause loads the model. Wait for it. Do not send it again.
 - One request runs at a time. The others wait in line.
-- 429 with queue_full: 8 requests wait already (max_waiting in tank.json). Ask again later.
+- 429 with queue_full: The waiting queue reached its configured limit (max_waiting in tank.json, default 8). Try again later.
 - 503 with gaming_mode, game_running or cannot_look: the owner needs the card. Stop, and say so. Do not ask again in a loop, and do not change the mode.
 - 503 with engine_failed: the load failed. The reason is in engine.log. The same model is refused for 30 seconds.
 - A stream can end with "event: error" instead of [DONE]. The answer before it is not complete.
