@@ -1,16 +1,16 @@
-<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Tank: Games get the GPU back"></a>
+<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Tank: Local models on demand."></a>
 
 # Scuba Tank
 
-One graphics card for your agents and your games.
+**One graphics card for your agents and your games.** Scuba Tank loads a local model on the first request and unloads it when idle. In the default `auto` mode, detecting a game interrupts the answer and stops the model engine. Other programs keep their GPU memory.
 
-A small server for a gaming PC. It loads a local model when an agent asks for one, unloads it when nobody asks, and takes it off the card when a game starts.
+[Follow three requests](#example): one before a game, one during it and one after. The example uses a tiny test model and a stand-in for the game, so its timings won’t tell you how fast your model loads.
 
 ## What you get
 
 - **One address for your agents:** `http://127.0.0.1:18265`. It takes requests in the OpenAI and the Anthropic format and passes them on to the engine.
-- **An empty card when nobody asks.** The model loads with the first request and leaves after five minutes without one.
-- **The game comes first.** While a model is loaded, the server looks for a running game once a second. When it finds one, it cuts the running answer and ends the engine. Agents get the reason.
+- **Idle timeout.** The model loads with the first request and leaves after five minutes without one.
+- **In `auto` mode, the game comes first.** While a model is loaded, the server looks for a running game once a second. When it finds one, it cuts the running answer and ends the engine. Agents get the reason.
 - **A switch.** `auto` is the default. `gaming` keeps the card free, `agents` ignores games.
 - **Nothing to install** except Python and an engine. The server uses the Python standard library only.
 
@@ -75,7 +75,7 @@ Agents need room for long prompts. Arguments after `--` go to the engine: `add l
 | `status` | shows the mode, the engine and the card |
 | `ask TEXT` | sends one question and times the answer |
 | `gaming` | frees the card and keeps it free, and returns when the engine has ended |
-| `auto` | models load on request, and leave when a game starts |
+| `auto` | models load on request and unload when the server detects a game |
 | `agents` | models load on request, also while a game runs |
 
 For a double click there are `Start.cmd`, `Gaming.cmd` and `Auto.cmd`. The mode stays when you restart.
