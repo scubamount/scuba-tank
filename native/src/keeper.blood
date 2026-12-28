@@ -1,0 +1,203 @@
+namespace tank
+
+struct Failure { until: f64 = 0.0, message: str = "" }
+struct Tank {
+    key: str, failed: Vec<Failure>, queue: Vec<Request> = [],
+    pid: i32 = 0, model: u64 = 0, port: u64 = 0, ready: bool = false,
+    began: f64 = 0.0, last_use: f64 = 0.0, check_at: f64 = 0.0, probe_at: f64 = 0.0,
+    active: bool = false, stream: bool = false, body: std.bytes.Bytes, line: u64 = 0
+}
+fn status(c: Config, t: Tank) -> str needs { IO } {
+    let why = if refusal(c) is .Some(r) { "{\"code\": ${quote(r.code)}, \"reason\": ${quote(r.message)}}" } else { "null" }
+    let state = if t.pid == 0 { "empty" } else if t.ready { "ready" } else { "loading" }
+    let model = if t.pid == 0 { "null" } else { quote(c.models[t.model].name) }
+    let left = if t.ready && t.queue.is_empty() { "${(c.idle_seconds - (now()-t.last_use)).round_ties_even().to_u64()}" } else { "null" }
+    let list = std.text.join(c.models.map { m => quote(m.name) },", ")
+    "{\"mode\": ${quote(read_mode(c.home))}, \"state\": \"$state\", \"model\": $model, \"requests\": ${t.queue.len()}, \"unloads_in_seconds\": $left, \"refuses\": $why, \"models\": [$list]}"
+}
+fn unload(c: Config, mut t: Tank, reason: str, patience: f64) needs { IO } {
+    if t.pid == 0 { return }
+    let began = now()
+    stop_engine(t.pid,patience)
+    t.pid = 0
+    t.ready = false
+    let duration = format1(now()-began)
+    let end = reason.len()
+    while end > 0 && reason.byte(end-1) == 46 { end -= 1 }
+    let split = std.text.decode_char(reason,0).len
+    let why = std.text.upper(reason[0..split])
+    if end > split { why.push(reason[split..end]) }
+    Platform.say("${c.models[t.model].name}: stopped in $duration s. $why.",1)
+}
+fn done(mut t: Tank) needs { IO } {
+    if t.active { finish(); t.active = false }
+    t.stream = false
+    t.body.clear()
+    t.line = 0
+    let _ = try t.queue.remove(0)
+    t.last_use = now()
+}
+fn deny(mut t: Tank, why: Refusal) needs { IO } {
+    let fd = t.queue[0].fd
+    if t.stream {
+        let _ = send(fd,"event: error\ndata: ${error_json(why)}\n\n")
+        close_client(fd)
+    } else { reject(fd,why) }
+    done(mut t)
+}
+fn refuse_all(c: Config, mut t: Tank, why: Refusal, patience: f64) needs { IO } {
+    while !t.queue.is_empty() { deny(mut t,why) }
+    unload(c,mut t,why.message,patience)
+}
+fn failure(c: Config, mut t: Tank, why: str) needs { IO } {
+    let id = t.queue[0].model
+    let message = "The engine for ${c.models[id].name} $why. Its output is in engine.log."
+    Platform.say("$message The next try is possible in 30 s.",0)
+    t.failed[id] = Failure { until: now()+30.0, message: message.clone() }
+    deny(mut t,Refusal { code: "engine_failed", message: move message })
+}
+fn load_engine(c: Config, mut t: Tank) needs { IO } {
+    let id = t.queue[0].model
+    let name = c.models[id].name
+    if t.pid != 0 { unload(c,mut t,"$name is next",8.0) }
+    if now() < t.failed[id].until {
+        let message = t.failed[id].message.clone()
+        deny(mut t,Refusal { code: "engine_failed", message: move message })
+        return
+    }
+    t.port = free_port()
+    t.model = id
+    t.began = now()
+    t.probe_at = t.began
+    t.check_at = t.began+c.check_seconds
+    Platform.say("$name: loading",0)
+    let port = "${t.port}"
+    let command = c.models[id].command.map { arg => arg.replace("{port}",port).replace("{key}",t.key) }
+    let pid = try { start_engine(command,std.path.join(c.home,"engine.log"))? } catch {
+        Problem { message, .. } => { failure(c,mut t,"did not start ($message)"); return }
+    }
+    t.pid = pid
+}
+fn probe(c: Config, mut t: Tank) needs { IO } {
+    if t.active {
+        let .Some(result) = event(0) else { return }
+        if !result.done { return }
+        finish()
+        t.active = false
+        if !result.failed && result.status == 200 {
+            t.ready = true
+            Platform.say("${c.models[t.model].name}: ready after ${format1(now()-t.began)} s.",1)
+            return
+        }
+        t.probe_at = now()+0.05
+    }
+    let problem = if poll_engine(t.pid) is .Some(code) { "ended with code $code while it loaded" }
+        else if now()-t.began > c.load_seconds {
+            let seconds = if c.load_seconds == c.load_seconds.floor() { "${c.load_seconds.to_u64()}" } else { std.json.encode(c.load_seconds) }
+            "was not ready after $seconds s"
+        } else { "" }
+    if !problem.is_empty() {
+        unload(c,mut t,"the load failed",8.0)
+        failure(c,mut t,problem)
+    } else if now() >= t.probe_at {
+        try { begin(t.port,c.models[t.model].ready,"",t.key,true)?; t.active = true }
+        catch { Problem { .. } => { t.probe_at = now()+0.05 } }
+    }
+}
+fn engine_ended() -> Refusal {
+    Refusal { status: 502, code: "engine_ended", message: "The engine ended before the answer was complete. Its output is in engine.log." }
+}
+// Hold an incomplete event back. An interruption must start on an event boundary.
+fn events(mut t: Tank, data: [u8]) -> bool needs { IO } {
+    let start = 0u64
+    for i in 0..data.len() {
+        if data[i] != 10 { continue }
+        t.body.push_bytes(data[start..i+1])
+        start = i+1
+        let blank = true
+        for b in t.body.view_of()[t.line..t.body.len()] { if !std.text.is_ascii_space(b) { blank = false; break } }
+        if blank {
+            if !send(t.queue[0].fd,t.body.view_of()) { return false }
+            t.body.clear()
+        }
+        t.line = t.body.len()
+    }
+    t.body.push_bytes(data[start..data.len()])
+    true
+}
+fn forward(mut t: Tank) needs { IO } {
+    let fd = t.queue[0].fd
+    if !t.active {
+        try { begin(t.port,t.queue[0].path,t.queue[0].body,t.key,false)? } catch {
+            Problem { .. } => { deny(mut t,engine_ended()); return }
+        }
+        t.active = true
+    }
+    if disconnected(fd) { close_client(fd); done(mut t); return }
+    while true {
+        if backlog(fd) > 0 { return }
+        let .Some(part) = event(0) else { return }
+        if part.failed { deny(mut t,engine_ended()); return }
+        if !t.stream && part.kind.starts_with("text/event-stream") {
+            stream_head(fd,part.status,part.kind)
+            t.stream = true
+        }
+        if t.stream {
+            if !events(mut t,part.bytes) { close_client(fd); done(mut t); return }
+        } else { t.body.push_bytes(part.bytes) }
+        if part.done {
+            if t.stream {
+                if !t.body.is_empty() { let _ = send(fd,t.body.view_of()) }
+                close_client(fd)
+            } else { reply(fd,part.status,part.kind,t.body.view_of()) }
+            done(mut t)
+            return
+        }
+        if now() >= t.check_at { return }
+    }
+}
+fn keep(c: Config, mut t: Tank) needs { IO } {
+    let first = !t.queue.is_empty() && !t.active && (t.pid == 0 || t.ready)
+    if first || (t.pid != 0 && now() >= t.check_at) {
+        if refusal(c) is .Some(why) { refuse_all(c,mut t,why,2.0); return }
+        t.check_at = now() + c.check_seconds
+        if t.ready && poll_engine(t.pid).is_some() {
+            if t.active { deny(mut t,engine_ended()) }
+            unload(c,mut t,"it had ended by itself",8.0)
+            return
+        }
+        if t.queue.is_empty() && t.ready && now()-t.last_use >= c.idle_seconds {
+            unload(c,mut t,"no request came",8.0)
+            return
+        }
+    }
+    if t.queue.is_empty() { return }
+    if t.pid == 0 || t.model != t.queue[0].model { load_engine(c,mut t); return }
+    if !t.ready { probe(c,mut t); return }
+    forward(mut t)
+}
+fn serve(c: Config) needs { IO } fails { Problem } {
+    if c.models.is_empty() { fail Problem { message: "There is no model yet. Add one: python -m scuba_tank add ENGINE MODEL" } }
+    let key = try { std.text.to_hex(std.sys.Random.bytes(16)?) } catch {
+        std.os.Errno { .. } => fail Problem { message: "Can not make a key for the engine." }
+    }
+    listen_local(c.port)?
+    defer stop_listener()
+    if Platform.printer() != 0 { fail Problem { message: "Can not start the server log." } }
+    defer Platform.finish_printer()
+    let t = Tank { key: move key, failed: Vec.filled<Failure>(c.models.len(),Failure {}), body: std.bytes.Bytes.new() }
+    Platform.say("Listening on http://127.0.0.1:${c.port}/v1, mode ${read_mode(c.home)}, models: ${std.text.join(names(c),", ")}",0)
+    while !closing() {
+        let wait = if t.pid == 0 && t.queue.is_empty() { 200u64 }
+            else if t.pid != 0 && !t.ready { if t.active { 5u64 } else { std.num.min(50u64,((t.probe_at-now())*1000.0).ceil().to_u64()) } }
+            else if !t.queue.is_empty() && !t.active { 0u64 } else { 25u64 }
+        if receive(c,wait) is .Some(req) {
+            if req.path == "/status" { reply(req.fd,200,"application/json",status(c,t)) }
+            else if t.queue.len().to_f64() > c.max_waiting {
+                reject(req.fd,Refusal { status: 429, code: "queue_full", message: "Too many requests are waiting." })
+            } else { t.queue.push(move req) }
+        }
+        if !closing() { keep(c,mut t) }
+    }
+    refuse_all(c,mut t,Refusal { code: "stopping", message: "The server is stopping." },8.0)
+}

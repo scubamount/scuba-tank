@@ -1,0 +1,500 @@
+namespace tank
+
+const PROGRAM: str = "python -m scuba_tank"
+const NO_SERVER: str = "The server does not run. Start it: python -m scuba_tank serve"
+
+/// What one parser takes: the words before the command, or the words after it.
+struct Level {
+    program: str,
+    usage: str,
+    help: str,
+    options: Vec<str>,
+    wanted: Vec<str>,
+    // The first value is a command, and every word after it belongs to that command.
+    leads: bool = false
+}
+struct Parsed {
+    values: Vec<str> = [],
+    choice: str = "",
+    extras: Vec<str> = [],
+    rest: Vec<str> = [],
+    helped: bool = false
+}
+/// One option that a word can mean. `joined` says that the value stood after "=".
+struct Match { option: str, value: Option<str> = .None, joined: bool = false }
+
+fn mode_meaning(mode: str) -> str {
+    if mode == "gaming" { return "no model is loaded, and none will load" }
+    if mode == "agents" { return "models load on request, also while a game runs" }
+    "models load on request, and leave when a game starts"
+}
+
+fn command_names() -> Vec<str> { ["add", "serve", "status", "ask", "auto", "gaming", "agents"] }
+
+fn top_level() -> Level {
+    let usage = "usage: $PROGRAM [-h] COMMAND ..."
+    let auto = mode_meaning("auto")
+    let gaming = mode_meaning("gaming")
+    let agents = mode_meaning("agents")
+    let lines: Vec<str> = [
+        usage.clone(),
+        "",
+        "One graphics card for agents and games.",
+        "",
+        "positional arguments:",
+        "  COMMAND",
+        "    add       add a model: the llama-server program and a GGUF file",
+        "    serve     run the server in this window",
+        "    status    show the mode, the engine and the card",
+        "    ask       send one question and time the answer",
+        "    auto      $auto",
+        "    gaming    $gaming",
+        "    agents    $agents",
+        "",
+        "options:",
+        "  -h, --help  show this help message and exit",
+        ""
+    ]
+    Level {
+        program: PROGRAM.clone(),
+        usage,
+        help: std.text.join(lines, "\n"),
+        options: ["-h", "--help"],
+        wanted: ["COMMAND"],
+        leads: true
+    }
+}
+
+fn command_level(name: str) -> Level {
+    let program = "$PROGRAM $name"
+    if name == "add" {
+        let usage = "usage: $program [-h] [--name NAME] engine model [-- more arguments for the engine]"
+        let lines: Vec<str> = [
+            usage.clone(),
+            "",
+            "positional arguments:",
+            "  engine       path of llama-server, or its name when it is on the PATH",
+            "  model        path of the GGUF file",
+            "",
+            "options:",
+            "  -h, --help   show this help message and exit",
+            "  --name NAME  how clients call the model (default: the file name)",
+            ""
+        ]
+        return Level {
+            program, usage, help: std.text.join(lines, "\n"),
+            options: ["-h", "--help", "--name"], wanted: ["engine", "model"]
+        }
+    }
+    if name == "ask" {
+        let usage = "usage: $program [-h] [--model MODEL] text"
+        let lines: Vec<str> = [
+            usage.clone(),
+            "",
+            "positional arguments:",
+            "  text",
+            "",
+            "options:",
+            "  -h, --help     show this help message and exit",
+            "  --model MODEL  default: the first model",
+            ""
+        ]
+        return Level {
+            program, usage, help: std.text.join(lines, "\n"),
+            options: ["-h", "--help", "--model"], wanted: ["text"]
+        }
+    }
+    let usage = "usage: $program [-h]"
+    let help = "$usage\n\noptions:\n  -h, --help  show this help message and exit\n"
+    Level { program, usage, help, options: ["-h", "--help"], wanted: [] }
+}
+
+fn usage_problem(level: Level, message: str) -> Problem {
+    Problem { message: "${level.usage}\n${level.program}: error: $message", exit: 2 }
+}
+
+/// A text in quotes, as Python's repr writes it.
+fn python_quote(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let digits = "0123456789abcdef"
+    let quoted = mark.clone()
+    for c in s.chars() {
+        let code: u32 = c
+        let letter = std.text.from_scalar(code)
+        if letter == "\\" || letter == mark {
+            quoted.push("\\")
+            quoted.push(letter)
+        } else if code == 10 { quoted.push("\\n") }
+        else if code == 13 { quoted.push("\\r") }
+        else if code == 9 { quoted.push("\\t") }
+        else if code < 32 || (code >= 127 && code <= 160) || code == 173 {
+            let high = (code / 16).to_u64()
+            let low = (code % 16).to_u64()
+            quoted.push("\\x")
+            quoted.push(digits[high..high + 1])
+            quoted.push(digits[low..low + 1])
+        } else { quoted.push(letter) }
+    }
+    quoted.push(mark)
+    quoted
+}
+
+fn letters(s: str) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        all.push(code)
+    }
+    all
+}
+
+/// The letters two texts share: the longest common piece, then the same on each side of it.
+fn shared_letters(a: [u32], b: [u32]) -> u64 {
+    let best: u64 = 0
+    let best_a: u64 = 0
+    let best_b: u64 = 0
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let size: u64 = 0
+            while i + size < a.len() && j + size < b.len() && a[i + size] == b[j + size] { size = size + 1 }
+            if size > best {
+                best = size
+                best_a = i
+                best_b = j
+            }
+        }
+    }
+    if best == 0 { return 0 }
+    best + shared_letters(a[0..best_a], b[0..best_b])
+        + shared_letters(a[best_a + best..a.len()], b[best_b + best..b.len()])
+}
+
+/// The command that was probably meant: at least 60 % alike, by the measure of Python's difflib.
+fn closest_command(word: str) -> str {
+    let given = letters(word)
+    // No command has more than six letters, so nothing this long is 60 % alike.
+    if given.len() > 20 { return "" }
+    let best = ""
+    let best_shared: u64 = 0
+    let best_total: u64 = 1
+    for name in command_names() {
+        let known = letters(name)
+        let shared = shared_letters(known.view_of(), given.view_of())
+        let total = known.len() + given.len()
+        if shared * 10 < total * 3 { continue }
+        let left = shared * best_total
+        let right = best_shared * total
+        if left > right || (left == right && name > best) {
+            best = name.clone()
+            best_shared = shared
+            best_total = total
+        }
+    }
+    best
+}
+
+/// The options a word can mean. .None is a plain value, and an empty list an unknown option.
+fn option_matches(word: str, options: Vec<str>) -> Option<Vec<Match>> {
+    if word.len() < 2 || !word.starts_with("-") { return .None }
+    let found: Vec<Match> = []
+    if options.contains(word) {
+        found.push(Match { option: word.clone() })
+        return .Some(found)
+    }
+    let cut = word.find("=") ?? word.len()
+    let joined = cut < word.len()
+    let start = word[0..cut].clone()
+    let value: Option<str> = .None
+    if joined { value = .Some(word[cut + 1..word.len()].clone()) }
+    if joined && options.contains(start) {
+        found.push(Match { option: start, value, joined })
+        return .Some(found)
+    }
+    for option in options {
+        if option.len() == 2 && word.starts_with(option) {
+            found.push(Match { option: option.clone(), value: .Some(word[2..word.len()].clone()) })
+        } else if option.starts_with(start) {
+            found.push(Match { option: option.clone(), value: value.clone(), joined })
+        }
+    }
+    if !found.is_empty() { return .Some(found) }
+    let digit: u64 = if word.byte(1) == 46 { 2 } else { 1 }
+    if digit < word.len() && word.byte(digit) >= 48 && word.byte(digit) <= 57 { return .None }
+    if word.contains(" ") { return .None }
+    .Some(found)
+}
+
+/// The value that somebody gave to -h or --help, which take none. "-hx" is still a call for help.
+fn help_value(given: Match) -> Option<str> {
+    let value = given.value.clone()
+    let .Some(rest) = value else { return .None }
+    if given.option == "--help" || given.joined { return .Some(rest.clone()) }
+    let at: u64 = 0
+    while at < rest.len() {
+        if rest.byte(at) == 45 { return .Some(rest[at..rest.len()].clone()) }
+        if rest.byte(at) != 104 { return .None }
+        at = at + 1
+        if at < rest.len() && rest.byte(at) == 61 { return .Some(rest[at + 1..rest.len()].clone()) }
+    }
+    .None
+}
+
+/// Sort the words of one level, by the rules of Python's argparse.
+fn parse_level(words: Vec<str>, level: Level) -> Parsed needs { IO } fails { Problem } {
+    let parsed = Parsed {}
+    let plain = false       // "--" has been seen: what follows are values.
+    let after_value = false // The word before this one was taken as a value.
+    let at: u64 = 0
+    while at < words.len() {
+        let word = words[at].clone()
+        at = at + 1
+        if !plain && word == "--" {
+            plain = true
+            let needed = parsed.values.len() < level.wanted.len() && at < words.len()
+            if !after_value && !needed { parsed.extras.push(word) }
+            after_value = false
+            continue
+        }
+        let matches: Option<Vec<Match>> = if plain { .None } else { option_matches(word, level.options) }
+        let .Some(found) = matches else {
+            after_value = parsed.values.len() < level.wanted.len()
+            if !after_value {
+                parsed.extras.push(word)
+                continue
+            }
+            parsed.values.push(word)
+            if level.leads {
+                parsed.rest = words.slice(at, words.len())
+                break
+            }
+            continue
+        }
+        after_value = false
+        if found.is_empty() {
+            parsed.extras.push(word)
+            continue
+        }
+        if found.len() > 1 {
+            let options: Vec<str> = []
+            for one in found { options.push(one.option.clone()) }
+            let all = std.text.join(options, ", ")
+            fail usage_problem(level, "ambiguous option: $word could match $all")
+        }
+        let option = found[0].option.clone()
+        if option == "-h" || option == "--help" {
+            if help_value(found[0]) is .Some(value) {
+                let shown = python_quote(value)
+                fail usage_problem(level, "argument -h/--help: ignored explicit argument $shown")
+            }
+            out(level.help)
+            parsed.helped = true
+            return parsed
+        }
+        if found[0].value is .Some(value) {
+            parsed.choice = value.clone()
+            continue
+        }
+        let follows = at < words.len() && words[at] != "--" && option_matches(words[at], level.options).is_none()
+        if !follows { fail usage_problem(level, "argument $option: expected one argument") }
+        parsed.choice = words[at].clone()
+        at = at + 1
+    }
+    if parsed.values.len() < level.wanted.len() {
+        let missing = std.text.join(level.wanted.slice(parsed.values.len(), level.wanted.len()), ", ")
+        fail usage_problem(level, "the following arguments are required: $missing")
+    }
+    parsed
+}
+
+/// The command that was given. Its name is empty when help was asked for and printed.
+fn arguments(argv: Vec<str>) -> Command needs { IO } fails { Problem } {
+    let words = argv.clone()
+    let command = Command {}
+    if !words.is_empty() && words[0] == "add" && words.contains("--") {
+        let cut: u64 = 0
+        while words[cut] != "--" { cut = cut + 1 }
+        command.extra = words.slice(cut + 1, words.len())
+        words.truncate(cut)
+    }
+    let top = top_level()
+    let first = parse_level(words, top)?
+    if first.helped { return Command {} }
+    let name = first.values[0].clone()
+    if !command_names().contains(name) {
+        let shown = python_quote(name)
+        let known: Vec<str> = []
+        for one in command_names() { known.push(python_quote(one)) }
+        let choices = std.text.join(known, ", ")
+        let closest = closest_command(name)
+        let hint = if closest.is_empty() { "" } else { ", maybe you meant '$closest'?" }
+        fail usage_problem(top, "argument COMMAND: invalid choice: $shown$hint (choose from $choices)")
+    }
+    let second = parse_level(first.rest, command_level(name))?
+    if second.helped { return Command {} }
+    let extras = first.extras.clone()
+    for word in second.extras { extras.push(word.clone()) }
+    if !extras.is_empty() {
+        let all = std.text.join(extras, " ")
+        fail usage_problem(top, "unrecognized arguments: $all")
+    }
+    if name == "add" {
+        command.engine = second.values[0].clone()
+        command.model = second.values[1].clone()
+        command.alias = second.choice.clone()
+    } else if name == "ask" {
+        command.text = second.values[0].clone()
+        command.model = second.choice.clone()
+    }
+    command.name = name
+    command
+}
+
+/// Ask the running server for its status. .None when it does not run.
+fn server_status(c: Config) -> Option<std.json.Value> needs { IO } fails { Problem } {
+    let nothing: Vec<u8> = []
+    begin(c.port, "/status", nothing, "", false)?
+    defer finish()
+    let body: Vec<u8> = []
+    let ended = false
+    while !ended {
+        let .Some(chunk) = event(1000) else { continue }
+        if chunk.failed {
+            if chunk.status == 0 { return .None }
+            fail Problem { message: "The server ended before its answer was complete." }
+        }
+        body.push_bytes(chunk.bytes)
+        ended = chunk.done
+    }
+    let status = parse(std.text.from_utf8_lossy(body))
+    if field(status, "state").is_empty() {
+        fail Problem { message: "What answers on port ${c.port} is not Scuba Tank." }
+    }
+    .Some(status)
+}
+
+fn show_status(c: Config) needs { IO } fails { Problem } {
+    let answer = server_status(c)?
+    let mode = read_mode(c.home)
+    let meaning = mode_meaning(mode)
+    out("mode    $mode: $meaning\n")
+    let .Some(status) = answer else {
+        out("server  does not run. Start it: $PROGRAM serve\n")
+        return
+    }
+    out("server  http://127.0.0.1:${c.port}/v1\n")
+    let state = field(status, "state")
+    let model = field(status, "model")
+    let engine = if state == "empty" { "no model is loaded" } else { "$model is $state" }
+    if status.get_view("unloads_in_seconds") is .Some(left) {
+        if left is .Number { .. } { engine.push(", unloads in $left s") }
+    }
+    out("engine  $engine\n")
+    if status.get_view("refuses") is .Some(why) {
+        let reason = field(why, "reason")
+        if !reason.is_empty() { out("        $reason\n") }
+    }
+    let models: Vec<str> = []
+    if status.get_view("models") is .Some(list) {
+        let i: u64 = 0
+        while true {
+            let .Some(name) = list.at_view(i) else { break }
+            models.push(name.as_str() ?? "")
+            i = i + 1
+        }
+    }
+    let known = std.text.join(models, ", ")
+    out("models  $known\n")
+    if card() is .Some(found) {
+        out("card    ${found.name}: ${found.used} of ${found.total} MiB in use\n")
+    }
+}
+
+fn show_mode(c: Config, mode: str) needs { IO } fails { Problem } {
+    if mode == "gaming" {
+        // Come back only when the card is free. The server looks at the mode every check_seconds.
+        let until = now() + c.check_seconds + 30.0
+        while true {
+            let .Some(status) = server_status(c)? else { break }
+            if field(status, "state") == "empty" { break }
+            if now() > until { fail Problem { message: "The mode is saved, but the engine still runs." } }
+            pause(100)
+        }
+    }
+    let meaning = mode_meaning(mode)
+    out("$mode: $meaning\n")
+}
+
+/// Print the words in one line of the stream, and keep the time of the first one.
+fn show_event(line: [u8], mut first: Option<f64>, mut complete: bool) needs { IO } fails { Problem } {
+    if !std.bytes.starts_with(line, b"data:") { return }
+    let data = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[5..line.len()]))
+    if data == "[DONE]" { complete = true; return }
+    let given = parse(data)
+    if given is .Null { fail Problem { message: "\nThe server sent an event that is not valid JSON." } }
+    if given.get_view("error") is .Some(why) {
+        let message = field(why, "message")
+        if !message.is_empty() { fail Problem { message: "\n$message" } }
+    }
+    let .Some(choices) = given.get_view("choices") else { return }
+    let i: u64 = 0
+    while true {
+        let .Some(choice) = choices.at_view(i) else { break }
+        i = i + 1
+        if !field(choice, "finish_reason").is_empty() { complete = true }
+        let .Some(delta) = choice.get_view("delta") else { continue }
+        let piece = field(delta, "content")
+        if first.is_none() && !(piece.is_empty() && field(delta, "reasoning_content").is_empty()) {
+            first = .Some(now())
+        }
+        if !piece.is_empty() { out(piece) }
+    }
+}
+
+fn ask(c: Config, cmd: Command) needs { IO } fails { Problem } {
+    let model = cmd.model.clone()
+    if model.is_empty() && !c.models.is_empty() { model = c.models[0].name.clone() }
+    let named = if model.is_empty() { "null" } else { quote(model) }
+    let question = quote(cmd.text)
+    let body = "{\"model\": $named, \"stream\": true, \"messages\": [{\"role\": \"user\", \"content\": $question}]}"
+    let began = now()
+    let first: Option<f64> = .None
+    let complete = false
+    begin(c.port, "/v1/chat/completions", body, "", false)?
+    defer finish()
+    let status: u64 = 0
+    let waiting: Vec<u8> = [] // the start of a line, or the whole of a refusal
+    let ended = false
+    while !ended {
+        let .Some(chunk) = event(1000) else { continue }
+        status = chunk.status
+        waiting.push_bytes(chunk.bytes)
+        if status == 200 {
+            let at: u64 = 0
+            while true {
+                let end = std.bytes.find_byte(waiting.view_of(), at, waiting.len(), 10)
+                if end == waiting.len() { break }
+                show_event(waiting.view_of()[at..end], mut first, mut complete)?
+                at = end + 1
+            }
+            waiting.consume(at)
+        }
+        if chunk.failed {
+            if status == 0 { fail Problem { message: NO_SERVER.clone() } }
+            if status == 200 { fail Problem { message: "\nThe server ended before the answer was complete." } }
+        }
+        ended = chunk.done || chunk.failed
+    }
+    if status != 200 {
+        let refusal = parse(std.text.from_utf8_lossy(waiting))
+        let message = ""
+        if refusal.get_view("error") is .Some(why) { message = field(why, "message") }
+        if message.is_empty() { message = "The server answered with status $status." }
+        fail Problem { message }
+    }
+    if !waiting.is_empty() { show_event(waiting.view_of(), mut first, mut complete)? }
+    if !complete { fail Problem { message: "\nThe server ended before the answer was complete." } }
+    let end = now()
+    let word = format1((first ?? end) - began)
+    let all = format1(end - began)
+    out("\n[$model: first word after $word s, all after $all s]\n")
+}

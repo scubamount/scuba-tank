@@ -74,9 +74,22 @@ def fetch(config, method, path, body=None):
         return None
 
 
+def _object(answer):
+    try:
+        body = json.load(answer)
+    except (ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 def get_status(config):
     answer = fetch(config, "GET", "/status")
-    return answer and json.load(answer)
+    if answer is None:
+        return None
+    status = _object(answer)
+    if not status.get("state"):
+        sys.exit(f"What answers on port {config['port']} is not Scuba Tank.")
+    return status
 
 
 def show_status(config):
@@ -117,18 +130,30 @@ def ask(config, text, model):
     if answer is None:
         sys.exit("The server does not run. Start it: python -m scuba_tank serve")
     if answer.status != 200:
-        sys.exit(json.load(answer)["error"]["message"])
+        error = _object(answer).get("error")
+        if isinstance(error, dict) and error.get("message"):
+            sys.exit(error["message"])
+        sys.exit(f"The server answered with status {answer.status}.")
+    complete = False
     for line in answer:
-        if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+        if not line.startswith(b"data:"):
+            continue
+        if line[5:].strip() == b"[DONE]":
+            complete = True
             continue
         event = json.loads(line[5:])
         if event.get("error"):
             sys.exit("\n" + event["error"]["message"])
         for choice in event.get("choices", ()):
-            piece = choice["delta"].get("content")
-            if piece or choice["delta"].get("reasoning_content"):
+            if choice.get("finish_reason"):
+                complete = True
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if piece or delta.get("reasoning_content"):
                 first = first or time.monotonic()
             print(piece or "", end="", flush=True)
+    if not complete:
+        sys.exit("\nThe server ended before the answer was complete.")
     end = time.monotonic()
     print(f"\n[{model}: first word after {(first or end) - began:.1f} s, all after {end - began:.1f} s]")
 

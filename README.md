@@ -1,5 +1,4 @@
-<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Tank: Local models on demand."></a>
-
+<a href="https://scubalabs.pages.dev/"><img src="docs/header.png" width="1280" alt="Scuba Tank: Local models on demand. A small orange cylinder with a valve."></a>
 # Scuba Tank
 
 **One graphics card for your agents and your games.** Scuba Tank loads a local model on the first request and unloads it when idle. In the default `auto` mode, detecting a game interrupts the answer and stops the model engine. Other programs keep their GPU memory.
@@ -16,7 +15,9 @@
 
 ## Quick start
 
-You need a Windows PC with an NVIDIA card, [Python](https://www.python.org/downloads/) 3.11 or newer, a model as a GGUF file, and `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp): `winget install llama.cpp`, or the CUDA build and its CUDA DLLs from the [releases](https://github.com/ggml-org/llama.cpp/releases), unpacked into one folder.
+You need a Windows PC with an NVIDIA card, [Git](https://git-scm.com/downloads/win), [Python](https://www.python.org/downloads/) 3.11 or newer, a model as a GGUF file, and `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp): `winget install llama.cpp`, or the CUDA build and its CUDA DLLs from the [releases](https://github.com/ggml-org/llama.cpp/releases), unpacked into one folder.
+
+Replace `C:\path\to\model.gguf` with your model's path. Put quotes around it if it contains spaces.
 
 ```powershell
 git clone https://github.com/scubamount/scuba-tank
@@ -31,7 +32,9 @@ When `llama-server` is not on the PATH, write its whole path. In a second window
 python -m scuba_tank ask "Who are you?"
 ```
 
-The first answer includes the load. Now start a game and ask again.
+The first answer includes the load. Now start a game and ask again. If the game is detected, the command names it instead of answering. Quit the game and ask again to reload the model.
+
+If Tank misses your game, add its executable name to `game_programs` in `tank.json` and restart the server. Or run `python -m scuba_tank gaming` before you play and `python -m scuba_tank auto` afterwards.
 
 ## Example
 
@@ -115,6 +118,10 @@ All of them are optional and stand in `tank.json`, next to `models`. Restart the
 - On Linux it finds Steam games, also under Proton. That part has tests, but nobody has tried it with a real game.
 - If you never play on this PC, llama-server alone is enough: `--sleep-idle-seconds` unloads it when idle.
 
+## What changed
+
+If a game cuts an answer short, `ask` now tells you it stopped and exits with an error. If another program uses the server port, `status` tells you. On a Mac you can also [run Tank with Blood](#on-a-mac-with-blood).
+
 ## Tests
 
 ```sh
@@ -123,6 +130,37 @@ python -m unittest discover -s tests
 
 Close your games first, because the tests look for real ones. They need no network, no account and no graphics card, and take less than a minute. They start the real server, a stand-in engine and a stand-in for a game. When `llama-server` is on the PATH, they also run the quick start with it and a 2 MB model that they make themselves.
 
+## On a Mac, with Blood
+
+There is a second way to run the commands and the server. With Blood 0.0.23 and the command line tools of Xcode:
+
+```sh
+(cd native && blood build tank.main -o "$PWD/../scuba-tank")
+./scuba-tank status
+./scuba-tank serve
+```
+
+Put `tank.json` next to the program or set `SCUBA_TANK_HOME`. Stop the other server first. For Windows use the Python program above. It uses a job object so the engine ends even if the server is killed.
+
+On a Mac with an M4 Pro, the time in milliseconds was:
+
+| What you wait for | Python 3.15.3 | Blood |
+| --- | ---: | ---: |
+| Start until the server lists the models | 50.62 | 5.08 |
+| List about 940 running programs | 32.73 | 4.67 |
+| `status` | 120.05 | 24.16 |
+| Three words, with the engine already running | 40.02 | 6.54 |
+| The same three words as a stream, to the end | 39.28 | 5.89 |
+
+The server still looks for a game on each request in `auto`. On the Mac it asks the system itself instead of starting `ps`. These are the middle times of seven pairs after one practice run, with a load of 21.67. The stand-in engine answered at once. They tell you nothing about how fast a model writes.
+
+`python3 -B native/compare.py ./scuba-tank` runs the server tests on this version. To time both versions and compare their replies to 320 requests, run:
+
+```sh
+(cd native && blood build bench.main -o "$PWD/../bench")
+python3 -B native/compare.py ./scuba-tank ./bench
+```
+
 ## Licence
 
 Apache-2.0, see [LICENSE](LICENSE). What it reads and what it does not protect from is in [SECURITY.md](SECURITY.md). llama.cpp has the MIT License and is not part of this repository, nor is any model.
@@ -130,3 +168,5 @@ Apache-2.0, see [LICENSE](LICENSE). What it reads and what it does not protect f
 Scuba Tank is not affiliated with NVIDIA, with llama.cpp or with the makers of the launchers and games that it finds.
 
 Part of [Scuba Labs](https://scubalabs.pages.dev/).
+
+The code is open under the Apache License 2.0. The Scuba Labs name, signs, pictures, films and design are not part of that license.

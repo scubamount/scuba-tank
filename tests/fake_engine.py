@@ -12,6 +12,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--port", type=int, required=True)
 parser.add_argument("--load", type=float, default=0.2, help="seconds until it is ready")
 parser.add_argument("--broken", action="store_true", help="end while it loads")
+parser.add_argument("--incomplete", action="store_true", help="end the stream without a final event")
 parser.add_argument("--end", type=float, default=0.1, help="seconds until it has ended when it is asked to")
 options = parser.parse_args()
 ready_at = time.monotonic() + options.load
@@ -82,7 +83,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.chunk(b'data: {"choices":\ndata: [{"del')
                     ending.wait()
                     return
-            self.chunk(b"data: [DONE]\n\n")
+            if not options.incomplete:
+                self.chunk(b"data: [DONE]\n\n")
             self.chunk(b"")
         except OSError:
             print("cancelled", given.get("tag", ""), flush=True)

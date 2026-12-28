@@ -1,0 +1,198 @@
+namespace tank
+
+extern service Processes {
+    fn programs(mut found: Buffer) -> i32 = "tank_programs";
+    fn table(mut rows: Buffer) -> i32 = "tank_process_table";
+    fn start(words: [u8]) -> i32 = "tank_engine_start";
+    fn poll(pid: i32) -> i32 = "tank_engine_poll";
+    fn signal(group: i32, sign: i32) = "tank_group_signal";
+    fn reap(pid: i32) = "tank_engine_reap";
+}
+
+struct GameRules { folders: Vec<Vec<str>>, programs: Vec<str>, excluded: Vec<str> }
+@derive(Copy) struct ProcessRow { pid: i32, parent: i32, group: i32 }
+
+fn path_parts(path: str) -> Vec<str> {
+    let plain = path.replace("\\", "/")
+    let end = plain.len()
+    while end > 0 && plain.byte(end - 1) == 47u8 { end = end - 1 }
+    std.text.split(plain[0..end].clone(), "/")
+}
+
+fn game_rules(config: Config) -> GameRules {
+    // Folders in which the launchers keep one folder for each game, on any drive.
+    let folders: Vec<str> = ["steamapps/common", "Epic Games", "XboxGames", "GOG Games", "GOG Galaxy/Games", "EA Games",
+        "Ubisoft Game Launcher/games", "Riot Games", "Rockstar Games", "Roberts Space Industries"]
+    // What lies in those folders and is no game: launchers, shared parts, and tools that people keep running.
+    let excluded: Vec<str> = ["Launcher", "Epic Online Services", "Riot Client", "RSI Launcher", "Social Club",
+        "Steamworks Shared", "Proton*", "SteamLinuxRuntime*", "wallpaper_engine", "Lossless Scaling", "DSX", "Soundpad"]
+    for folder in config.game_folders { folders.push(folder.clone()) }
+    for name in config.not_games { excluded.push(name.clone()) }
+    GameRules {
+        folders: [path_parts(std.text.lower(folder)) for folder in folders],
+        programs: [std.text.lower(name) for name in config.game_programs],
+        excluded: [std.text.lower(name) for name in excluded]
+    }
+}
+
+fn folder_at(parts: Vec<str>, start: u64, folder: Vec<str>) -> bool {
+    for i in 0..folder.len() {
+        if parts[start + i] != folder[i] { return false }
+    }
+    true
+}
+
+fn is_excluded(rules: GameRules, folder: str) -> bool {
+    for name in rules.excluded {
+        if folder == name { return true }
+        if name.ends_with("*") && folder.starts_with(name[0..name.len() - 1]) { return true }
+    }
+    false
+}
+
+fn match_game(rules: GameRules, path: str) -> str {
+    let parts = path_parts(path)
+    let lower = path_parts(std.text.lower(path))
+    let last = parts.len() - 1
+    if rules.programs.contains(lower[last]) { return parts[last].clone() }
+    for folder in rules.folders {
+        for start in 0..parts.len() {
+            let end = start + folder.len()
+            if end > last { break }
+            if folder_at(lower, start, folder) {
+                if is_excluded(rules, lower[end]) { return "" }
+                if end == last { return parts[end].clone() }
+                return "${parts[end]} (${parts[last]})"
+            }
+        }
+    }
+    ""
+}
+
+/// "My Game (game.exe)" for a program that belongs to a game, or nothing.
+fn game(config: Config, path: str) -> str { match_game(game_rules(config), path) }
+
+/// Paths of the programs that run now, as far as this user may see them.
+fn programs() -> Vec<str> needs { IO } fails { Problem } {
+    let found = Buffer {}
+    let code = Processes.programs(mut found)
+    if code != 0 { fail Problem { message: (std.os.Errno { code }).message() } }
+    let paths = std.text.split(text(mut found), "\0")
+    let _ = paths.pop() ?? ""
+    paths
+}
+
+/// The chosen mode. A file that can not be read or understood counts as gaming: the card stays free.
+fn read_mode(home: str) -> str needs { IO } {
+    let mode = try { std.sys.Fs.read_text(std.path.join(home, "mode.txt"))?.trim() } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "auto" } else { "gaming" },
+        std.Malformed { .. } => "gaming",
+    }
+    if mode == "auto" || mode == "agents" { mode } else { "gaming" }
+}
+
+fn write_mode(home: str, mode: str) needs { IO } fails { Problem } {
+    try { std.sys.Fs.write_atomic(std.path.join(home, "mode.txt"), "$mode\n")? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "Can not save the mode: ${kind.message()}." },
+    }
+}
+
+/// Why no model may be on the card now.
+fn refusal(config: Config) -> Option<Refusal> needs { IO } {
+    let mode = read_mode(config.home)
+    if mode == "agents" { return .None }
+    if mode == "gaming" {
+        return .Some(Refusal { code: "gaming_mode", message: "Gaming mode is on, so no local model runs. The owner of this PC can change that." })
+    }
+    let paths: Vec<str> = try { programs()? } catch {
+        // Without an answer the promise to the player can not be kept, so nothing loads.
+        Problem { .. } => return .Some(Refusal { code: "cannot_look", message: "Can not see which programs run (OSError), so no local model runs." }),
+    }
+    let rules = game_rules(config)
+    for path in paths {
+        let name = match_game(rules, path)
+        if !name.is_empty() {
+            return .Some(Refusal { code: "game_running", message: "A game is running: $name. No local model runs until it ends." })
+        }
+    }
+    .None
+}
+
+/// Start the engine in a session of its own, so that Ctrl+C in this window does not reach it.
+fn start_engine(command: Vec<str>, log: str) -> i32 needs { IO } fails { Problem } {
+    let words = std.bytes.Bytes.new()
+    words.push_str(log)
+    words.push_byte(0u8)
+    for word in command {
+        // The system ends a word at a zero byte, so the rest would become another argument.
+        if word.contains("\0") { fail Problem { message: "Invalid argument" } }
+        words.push_str(word)
+        words.push_byte(0u8)
+    }
+    let pid = Processes.start(words.view_of())
+    if pid < 0 { fail Problem { message: (std.os.Errno { code: 0 - pid }).message() } }
+    pid
+}
+
+/// The exit code when the engine has ended, or minus the signal that ended it. Its number stays taken until
+/// stop_engine, so that what it left behind can still be found.
+fn poll_engine(pid: i32) -> Option<i32> needs { IO } {
+    let code = Processes.poll(pid)
+    if code == 256 { .None } else { .Some(code) }
+}
+
+fn process_table() -> Option<Vec<ProcessRow>> needs { IO } {
+    let found = Buffer {}
+    if Processes.table(mut found) != 0 { return .None }
+    let data = take(mut found)
+    let reader = std.bytes.Reader.new(data.view_of())
+    let rows: Vec<ProcessRow> = []
+    while reader.remaining() >= 12 {
+        let pid = (reader.u32_le() ?? 0u32).to_i32()
+        let parent = (reader.u32_le() ?? 0u32).to_i32()
+        let group = (reader.u32_le() ?? 0u32).to_i32()
+        rows.push(ProcessRow { pid, parent, group })
+    }
+    .Some(rows)
+}
+
+/// Those of these process groups in which something runs, and the groups of what came from them.
+/// A script can give its engine a group of its own.
+fn live_groups(rows: Vec<ProcessRow>, groups: Vec<i32>) -> Vec<i32> {
+    let known = groups.clone()
+    let members = Set.new<i32>()
+    let grown = true
+    while grown {
+        grown = false
+        for row in rows {
+            if (known.contains(row.group) || members.contains(row.parent)) && members.insert(row.pid) {
+                grown = true
+                if !known.contains(row.group) { known.push(row.group) }
+            }
+        }
+    }
+    let live: Vec<i32> = []
+    for row in rows {
+        if known.contains(row.group) && !live.contains(row.group) { live.push(row.group) }
+    }
+    live
+}
+
+/// Ask the engine to end, wait that many seconds, then end it. The command can be a script that starts the
+/// engine, so this is for everything that came from the command, and returns when nothing of it runs.
+/// Call it once for each engine, also when poll_engine says that it has ended.
+fn stop_engine(pid: i32, patience: f64) needs { IO } {
+    let until = now() + patience
+    let sign = 15i32
+    let groups: Vec<i32> = [pid]
+    while true {
+        if process_table() is .Some(rows) { groups = live_groups(rows, groups) }
+        if groups.is_empty() { break }
+        if sign != 0 {
+            for group in groups { Processes.signal(group, sign) }
+        }
+        pause(50)
+        sign = if now() >= until { 9i32 } else { 0i32 }
+    }
+    Processes.reap(pid)
+}

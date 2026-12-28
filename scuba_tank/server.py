@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(404, "not_found", "Known addresses: " + ", ".join(sorted(PATHS)))
         try:
             model = json.loads(body)["model"]
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, RecursionError):
             raise Refused(400, "bad_request", 'The body must be a JSON object with a "model".') from None
         models = self.server.tank.config["models"]
         if not isinstance(model, str) or model not in models:

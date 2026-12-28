@@ -1,0 +1,349 @@
+// tank.json: the models and the few settings. Everything lies in one folder, the "home".
+namespace tank
+
+extern service Paths {
+    fn runs(path: [u8]) -> i32 = "tank_path_runs";
+    fn file(path: [u8]) -> i32 = "tank_path_file";
+    fn cwd(mut b: Buffer) -> () = "tank_path_cwd";
+    fn standard(mut b: Buffer) -> () = "tank_path_standard";
+    fn program(mut b: Buffer) -> () = "tank_path_program";
+}
+
+/// SCUBA_TANK_HOME, or the folder that holds this program.
+fn home() -> str needs { IO } {
+    let given = std.sys.Env.var("SCUBA_TANK_HOME") ?? ""
+    if !given.is_empty() { return given }
+    let b = Buffer { data: 0 }
+    Paths.program(mut b)
+    let program = text(mut b)
+    std.path.parent(program) ?? "."
+}
+
+/// Read and check tank.json. Every fault is named, with the setting that has it.
+fn load(home: str) -> Config needs { IO } fails { Problem } {
+    let given = config_read(home)?
+    config_check(home, given)?
+}
+
+/// Write a llama-server model into tank.json and return its name.
+fn add(home: str, cmd: Command) -> str needs { IO } fails { Problem } {
+    let .Some(program) = config_which(cmd.engine) else {
+        fail Problem { message: "No program found at ${cmd.engine}" }
+    }
+    let .Some(weights) = config_weights(cmd.model) else {
+        fail Problem { message: "No model file found at ${cmd.model}" }
+    }
+    let name = if cmd.alias.is_empty() { config_name(weights) } else { cmd.alias.clone() }
+    let given = config_read(home)?
+    let _ = config_check(home, given)? // Do not write into a file that has a fault.
+
+    let command: Vec<str> = [
+        config_absolute(program), "--model", weights.clone(), "--alias", name.clone(),
+        "--host", "127.0.0.1", "--port", "{port}", "--api-key", "{key}", "--parallel", "1",
+    ]
+    for word in cmd.extra { command.push(word.clone()) }
+    let words: Vec<std.json.Value> = []
+    for word in command { words.push(std.json.Value.Str { value: word.clone() }) }
+    let model = std.json.object()
+    model.push("command", std.json.Value.List { items: words.items })
+    model.push("ready", std.json.Value.Str { value: "/health" })
+    let entry = std.json.ObjectBuilder.finish(move model)
+    let models = if given.get_view("models") is .Some(old) {
+        config_put(old, name, entry)
+    } else {
+        config_put(std.json.Value.Null, name, entry)
+    }
+
+    let body = std.bytes.Bytes.new()
+    config_dump(config_put(given, "models", models), "", mut body)
+    body.push_str("\n")
+    try { config_write(std.path.join(home, "tank.json"), body)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "Can not write tank.json in $home" },
+    }
+    name
+}
+
+/// The JSON value in tank.json. A missing file is an empty object.
+priv fn config_read(home: str) -> std.json.Value needs { IO } fails { Problem } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(std.path.join(home, "tank.json"))? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail Problem { message: "Can not read tank.json in $home" } }
+            std.bytes.of_str("{}")
+        },
+    }
+    // Editors on Windows put a byte order mark in front.
+    let marked = raw.len() >= 3 && raw[0] == 239u8 && raw[1] == 187u8 && raw[2] == 191u8
+    let start: u64 = if marked { 3 } else { 0 }
+    let body: [u8] = raw[start..raw.len()]
+    try { std.json.Value.parse_bytes(body)? } catch {
+        e => {
+            let reason = if e.expected == "end of input" { "Extra data" }
+                else if e.expected == "`:`" { "Expecting ':' delimiter" }
+                else if e.expected.starts_with("`,`") { "Expecting ',' delimiter" }
+                else if e.at < body.len() && body[e.at] == '"' { "Unterminated string starting at" }
+                else if e.expected == "str" { "Expecting property name enclosed in double quotes" }
+                else { "Expecting value" }
+            let line = 1u64
+            let column = 1u64
+            let offset = 0u64
+            for i in 0..e.at {
+                if (body[i] & 192u8) == 128u8 { continue }
+                offset += 1
+                if body[i] == '\n' { line += 1; column = 1 } else { column += 1 }
+            }
+            fail Problem { message: "tank.json is not valid JSON: $reason: line $line column $column (char $offset)" }
+        },
+    }
+}
+
+priv fn config_check(home: str, given: std.json.Value) -> Config fails { Problem } {
+    if !given.is_object() { fail Problem { message: "tank.json must hold one JSON object" } }
+    let known: Vec<str> = [
+        "port", "idle_seconds", "check_seconds", "load_seconds", "max_waiting",
+        "game_folders", "game_programs", "not_games", "models",
+    ]
+    let keys = config_keys(given)
+    let unknown: Vec<str> = [key.clone() for key in keys if !known.contains(key)]
+    if !unknown.is_empty() {
+        unknown.sort()
+        fail Problem { message: "tank.json has an unknown setting: ${unknown[0]}" }
+    }
+    let port = config_number(given, "port", 18265.0)?
+    let idle_seconds = config_number(given, "idle_seconds", 300.0)?
+    let check_seconds = config_number(given, "check_seconds", 1.0)?
+    let load_seconds = config_number(given, "load_seconds", 300.0)?
+    let max_waiting = config_number(given, "max_waiting", 8.0)?
+    let game_folders = config_list(given, "game_folders")?
+    let game_programs = config_list(given, "game_programs")?
+    let not_games = config_list(given, "not_games")?
+    let broken = if given.get_view("port") is .Some(v) { config_is_float(v) } else { false }
+    if broken || port < 1024.0 || port > 65535.0 {
+        fail Problem { message: "port must be a whole number from 1024 to 65535" }
+    }
+    let models: Vec<Model> = []
+    if given.get_view("models") is .Some(listed) {
+        if !listed.is_object() { fail Problem { message: "models must be an object" } }
+        let called = config_keys(listed)
+        for name in called {
+            if listed.get_view(name) is .Some(v) { models.push(config_model(name, v)?) }
+        }
+    }
+    Config {
+        home: home.clone(), port: port.to_u64(), idle_seconds, check_seconds, load_seconds, max_waiting,
+        game_folders, game_programs, not_games, models,
+    }
+}
+
+priv fn config_model(name: str, v: std.json.Value) -> Model fails { Problem } {
+    let .Some(command) = v.get_view("command") else { fail config_misshapen(name) }
+    let .Some(ready) = v.get_view("ready") else { fail config_misshapen(name) }
+    if config_keys(v).len() != 2 { fail config_misshapen(name) }
+    let words: Vec<str> = config_texts(command) ?? []
+    let has_port = false
+    for word in words {
+        if word.contains("{port}") { has_port = true }
+    }
+    if !has_port {
+        fail Problem { message: "model ${name}: command must be a list of texts, and one of them must contain {port}" }
+    }
+    let path = ready.as_str() ?? ""
+    if !path.starts_with("/") {
+        fail Problem { message: "model ${name}: ready must be a path such as \"/health\"" }
+    }
+    Model { name: name.clone(), command: words, ready: path }
+}
+
+priv fn config_misshapen(name: str) -> Problem {
+    Problem { message: "model ${name} needs \"command\" and \"ready\", and nothing else" }
+}
+
+priv fn config_number(given: std.json.Value, name: str, fallback: f64) -> f64 fails { Problem } {
+    let .Some(v) = given.get_view(name) else { return fallback }
+    let n = v.as_f64() ?? 0.0
+    if !(n > 0.0 && n < 1000000.0) { fail Problem { message: "${name} must be a number above 0" } }
+    n
+}
+
+priv fn config_list(given: std.json.Value, name: str) -> Vec<str> fails { Problem } {
+    let .Some(v) = given.get_view(name) else { return [] }
+    let .Some(found) = config_texts(v) else { fail Problem { message: "${name} must be a list of names" } }
+    if found.contains("") { fail Problem { message: "${name} must be a list of names" } }
+    found
+}
+
+/// The texts of a list, or `.None` when `v` is no list or holds something else.
+priv fn config_texts(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let found: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(word) = item.as_str() else { return .None }
+        found.push(word)
+    }
+    .Some(found)
+}
+
+/// The keys of an object, each once, where it first stands. Of equal keys the last value counts.
+priv fn config_keys(v: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !found.contains(keys.get(i)) { found.push(keys.get(i).clone()) }
+        }
+    }
+    found
+}
+
+priv fn config_is_float(v: std.json.Value) -> bool {
+    if v is .Number { value } {
+        return value.text.contains(".") || value.text.contains("e") || value.text.contains("E")
+    }
+    false
+}
+
+/// A copy of the object `old` in which `key` has the value `item`. A key that was there keeps its
+/// place, because config_dump writes equal keys once.
+priv fn config_put(old: std.json.Value, key: str, item: std.json.Value) -> std.json.Value {
+    let next = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() { next.push(keys.get(i), values.get(i)) }
+    }
+    next.push(key, item)
+    std.json.ObjectBuilder.finish(move next)
+}
+
+/// Write `v` as json.dumps(v, indent=2, ensure_ascii=False) does.
+priv fn config_dump(v: std.json.Value, indent: str, mut into: std.bytes.Bytes) {
+    let inner = "${indent}  "
+    match v {
+        .Object { .. } => {
+            let keys = config_keys(v)
+            if keys.is_empty() {
+                into.push_str("{}")
+                return
+            }
+            into.push_str("{\n")
+            for i in 0..keys.len() {
+                if i > 0 { into.push_str(",\n") }
+                into.push_str(inner)
+                std.json.push_str(mut into, keys[i])
+                into.push_str(": ")
+                if v.get_view(keys[i]) is .Some(item) { config_dump(item, inner, mut into) }
+            }
+            into.push_str("\n")
+            into.push_str(indent)
+            into.push_str("}")
+        },
+        .List { items } => {
+            if items.len() == 0 {
+                into.push_str("[]")
+                return
+            }
+            into.push_str("[\n")
+            for i in 0..items.len() {
+                if i > 0 { into.push_str(",\n") }
+                into.push_str(inner)
+                config_dump(items.get(i), inner, mut into)
+            }
+            into.push_str("\n")
+            into.push_str(indent)
+            into.push_str("]")
+        },
+        .Str { value } => std.json.push_str(mut into, value),
+        .Number { value } => {
+            if config_is_float(v) { config_dump_float(v.as_f64() ?? 0.0, mut into) } else { into.push_str(value.text) }
+        },
+        .Null | .Bool { .. } => into.push_str(v.encode()),
+    }
+}
+
+/// Python writes a small exponent with two digits: 1e-05.
+priv fn config_dump_float(x: f64, mut into: std.bytes.Bytes) {
+    let short = ""
+    std.text.push_f64_shortest(mut short, x)
+    let at = short.find("e-") ?? short.len()
+    if at + 3 == short.len() {
+        into.push_str(short[0..at + 2])
+        into.push_str("0")
+        into.push_str(short[at + 2..short.len()])
+    } else {
+        into.push_str(short)
+    }
+}
+
+/// Write into the file that is there, also through a link, so its rights stay.
+priv fn config_write(path: str, body: [u8]) needs { IO } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+}
+
+/// Find a program as shutil.which does: a path is taken as it is, a bare name is looked up in PATH.
+priv fn config_which(engine: str) -> Option<str> needs { IO } {
+    if engine.is_empty() { return .None }
+    if engine.contains("/") {
+        if Paths.runs(engine) == 1 { return .Some(engine.clone()) }
+        return .None
+    }
+    let search = std.sys.Env.var("PATH") ?? config_standard_path()
+    if search.is_empty() { return .None }
+    let folders = search.split(":")
+    for folder in folders {
+        let found = std.path.join(folder, engine)
+        if Paths.runs(found) == 1 { return .Some(found) }
+    }
+    .None
+}
+
+priv fn config_standard_path() -> str needs { IO } {
+    let b = Buffer { data: 0 }
+    Paths.standard(mut b)
+    text(mut b)
+}
+
+priv fn config_absolute(path: str) -> str needs { IO } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let b = Buffer { data: 0 }
+    Paths.cwd(mut b)
+    let folder = text(mut b)
+    std.path.normalize(std.path.join(folder, path))
+}
+
+/// The model file with all links followed, or `.None` when there is no such file.
+priv fn config_weights(model: str) -> Option<str> needs { IO } {
+    // pathlib ignores "/" and "/." at the end.
+    let b: [u8] = model
+    let end: u64 = b.len()
+    while end > 1 && (b[end - 1] == '/' || (b[end - 1] == '.' && b[end - 2] == '/')) { end = end - 1 }
+    let found = try { std.sys.Fs.resolve(model[0..end].clone())? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if Paths.file(found) == 1 { .Some(found) } else { .None }
+}
+
+/// The file name without its ending, in small letters. All but a-z 0-9 . _ - becomes one "-".
+priv fn config_name(weights: str) -> str {
+    let slash = std.text.rfind(weights, "/") ?? 0
+    let leaf = weights[slash + 1..weights.len()].clone()
+    let dot = std.text.rfind(leaf, ".") ?? 0
+    let b: [u8] = leaf
+    let end: u64 = b.len()
+    // A name such as ".gguf" has no ending.
+    for i in 0..dot {
+        if b[i] != '.' { end = dot }
+    }
+    let small = std.text.lower(leaf[0..end])
+    let letters: [u8] = small
+    let name = ""
+    let gap = false
+    for c in letters {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+            name.push_byte(c)
+            gap = false
+        } else if !gap {
+            name.push("-")
+            gap = true
+        }
+    }
+    name
+}

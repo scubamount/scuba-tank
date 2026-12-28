@@ -1,0 +1,74 @@
+namespace tank
+
+bundle IO = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, Platform, Paths, Processes, Net, Transfer }
+extern service Platform {
+    fn take(mut b: Buffer, mut data: [u8]) = "tank_take";
+    fn decimal(value: f64, mut data: [u8]) -> u64 = "tank_decimal";
+    fn sleep(us: u32) -> i32 = "usleep";
+    fn card(mut data: [u8]) -> u64 = "tank_card";
+    fn printer() -> i32 = "tank_printer";
+    fn say(message: [u8], memory: i32) = "tank_say";
+    fn finish_printer() = "tank_finish_printer";
+}
+fn out(s: str) needs { IO } { std.sys.Stdio.write_out(s) ?? () }
+fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b,s,escape_del: true,escape_non_ascii: true)
+    b.to_str() ?? ""
+}
+fn field(v: std.json.Value, name: str) -> str {
+    let .Some(field) = v.get_view(name) else { return "" }
+    field.as_str() ?? ""
+}
+fn parse(s: str) -> std.json.Value { std.json.Value.parse(s) ?? std.json.Value.Null }
+fn format1(v: f64) -> str needs { IO } {
+    let buf = Vec.filled<u8>(64,0)
+    let n = Platform.decimal(v, mut buf)
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+fn now() -> f64 { std.perf.now_ns().to_f64()/1000000000.0 }
+fn pause(ms: u64) needs { IO } { let _ = Platform.sleep((ms*1000).to_u32()) }
+fn take(mut b: Buffer) -> Vec<u8> needs { IO } {
+    let data = Vec.filled<u8>(b.len,0)
+    Platform.take(mut b,mut data)
+    data
+}
+fn text(mut b: Buffer) -> str needs { IO } { std.sys.decode_utf8_lossy(take(mut b)) }
+fn names(c: Config) -> Vec<str> { c.models.map { model => model.name.clone() } }
+fn card() -> Option<Card> needs { IO } {
+    let buf = Vec.filled<u8>(4096,0)
+    let n = Platform.card(mut buf)
+    if n == 0 { return .None }
+    let lines = std.text.from_utf8_lossy(buf.view_of()[0..n]).lines()
+    if lines.is_empty() { return .None }
+    let words = lines[0].split(",")
+    let count = words.len()
+    if count < 3 { return .None }
+    let used = std.num.parse_u64(words[count-2].trim()) ?? std.u64.MAX
+    let total = std.num.parse_u64(words[count-1].trim()) ?? std.u64.MAX
+    if used == std.u64.MAX || total == std.u64.MAX { return .None }
+    .Some(Card { name: std.text.join(words.slice(0,count-2),",").trim(), used, total })
+}
+fn run() needs { IO } fails { Problem } {
+    let cmd = arguments(std.os.args())?
+    if cmd.name.is_empty() { return }
+    let folder = home()
+    if cmd.name == "add" {
+        let name = add(folder,cmd)?
+        out("Added $name. Run the server: python -m scuba_tank serve\n")
+        return
+    }
+    if cmd.name == "auto" || cmd.name == "gaming" || cmd.name == "agents" { write_mode(folder,cmd.name)? }
+    let config = load(folder)?
+    if cmd.name == "serve" { serve(config)? }
+    else if cmd.name == "status" { show_status(config)? }
+    else if cmd.name == "ask" { ask(config,cmd)? }
+    else { show_mode(config,cmd.name)? }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, Platform, Paths, Processes, Net, Transfer } {
+        try { run()?; 0u8 } catch {
+            Problem { message,exit } => { if !message.is_empty() { std.sys.Stdio.eprintln(message) }; exit }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+namespace tank
+
+@repr(C) struct TransferReply { status: u64 = 0, done: u32 = 0, failed: u32 = 0 }
+
+/// What has arrived since the last one. `status` is 0 until the engine has answered. The first
+/// chunk can come without bytes, as soon as the status and the kind are known.
+struct Chunk { status: u64, kind: str, bytes: Vec<u8>, done: bool, failed: bool }
+
+extern service Transfer {
+    fn begin(port: u64, path: [u8], body: [u8], key: [u8], probe: u32) -> i32 = "tank_transfer_begin";
+    fn next(wait_ms: u64, mut reply: TransferReply, mut kind: Buffer, mut bytes: Buffer) -> i32 = "tank_transfer_next";
+    fn finish() = "tank_transfer_finish";
+}
+
+/// Starts a request to an engine on this machine: a GET without a body, else a POST. Only a
+/// probe has a time limit. Each `begin` that succeeds needs a `finish` before the next one.
+fn begin(port: u64, path: str, body: [u8], key: str, probe: bool) needs { IO } fails { Problem } {
+    let limited: u32 = if probe { 1 } else { 0 }
+    let code = Transfer.begin(port, path, body, key, limited)
+    if code == 1 { fail Problem { message: "The last request to the engine is not finished." } }
+    if code == 2 { fail Problem { message: "The address or the key has characters that HTTP does not allow." } }
+    if code != 0 { fail Problem { message: "The request to the engine could not start." } }
+}
+
+/// Waits at most `wait_ms` for news. The chunk with `done` is the last one: after it, and when
+/// nothing came in time, there is `.None`.
+fn event(wait_ms: u64) -> Option<Chunk> needs { IO } {
+    let reply = TransferReply { status: 0 }
+    let type_buffer = Buffer { data: 0 }
+    let byte_buffer = Buffer { data: 0 }
+    if Transfer.next(wait_ms, mut reply, mut type_buffer, mut byte_buffer) == 0 { return .None }
+    let kind: str = if type_buffer.data == 0 { "application/json" } else { text(mut type_buffer) }
+    let bytes: Vec<u8> = if byte_buffer.data == 0 { [] } else { take(mut byte_buffer) }
+    .Some(Chunk { status: reply.status, kind, bytes, done: reply.done != 0, failed: reply.failed != 0 })
+}
+
+/// Ends the request, also in the middle, and closes its connection.
+fn finish() needs { IO } { Transfer.finish() }

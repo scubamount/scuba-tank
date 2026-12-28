@@ -1,5 +1,6 @@
 """The promises of the README, each shown with real processes: the server, an engine and a "game"."""
 import http.client
+import http.server
 import json
 import sys
 import threading
@@ -37,6 +38,8 @@ class Games(ServerCase):
 
     def test_a_game_takes_the_card_at_once_and_gives_it_back(self):
         answer = self.stream()
+        port = self.engine_port()
+        self.assertTrue(self.listens(port))
         game = self.play()
         rest = answer.read().decode()
         self.assertIn("event: error", rest)
@@ -44,14 +47,17 @@ class Games(ServerCase):
         self.assertNotIn("goodbye", rest)
         self.assertNotIn("[DONE]", rest)
         self.wait_for("empty")
+        self.assertFalse(self.listens(port), "The old engine still answers during a game")
 
         status, refused = self.chat()
         self.assertEqual((status, refused["error"]["code"]), (503, "game_running"))
         self.expect_steps("one: loading", "one: ready", "one: stopped")
 
         self.end(game)
-        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.status()["state"], "empty")
+        self.assertEqual(self.chat(), (200, {"text": "word word word "}))
         self.assertEqual(self.status()["state"], "ready")
+        self.assertTrue(self.listens(self.engine_port()))
         self.play()  # A model that waits for the next request leaves as well.
         self.wait_for("empty")
 
@@ -110,8 +116,9 @@ class StartedByAScript(ServerCase):
     def test_the_engine_ends_when_its_script_has_ended(self):
         self.assertEqual(self.chat("slow", orphan=True)[0], 200)
         self.wait_for("empty")
-        self.assertIn("It had ended by itself", self.said())
         self.assertFalse(self.listens(self.engine_port()), "The engine still runs")
+        self.expect_steps("slow: loading", "slow: ready", "slow: stopped")
+        self.assertIn("It had ended by itself", self.said())
 
 
 class GameWhileLoading(ServerCase):
@@ -180,6 +187,15 @@ class Failures(ServerCase):
         self.assertEqual(self.chat(crash=True)[1]["error"]["code"], "engine_ended")
         self.assertEqual(self.chat()[0], 200)
 
+    def test_deeply_nested_json_gets_a_bad_request_without_loading(self):
+        client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(client.close)
+        client.request("POST", "/v1/chat/completions", b"[" * 200_000)
+        answer = client.getresponse()
+        self.assertEqual(answer.status, 400)
+        self.assertEqual(json.load(answer)["error"]["code"], "bad_request")
+        self.expect_steps()
+
     def test_what_it_does_not_accept(self):
         self.assertEqual(self.chat("three")[1]["error"]["code"], "unknown_model")
         self.assertEqual(self.request("POST", "/v1/chat/completions", ["one"]).status, 400)
@@ -202,7 +218,39 @@ class Failures(ServerCase):
         until(lambda: not self.listens(self.engine_port()))
 
 
+class InterruptedAnswer(ServerCase):
+    models = {"one": fake("--incomplete")}
+
+    def test_ask_does_not_report_a_partial_answer_as_complete(self):
+        code, said = self.run_command("ask", "Hello?")
+        self.assertIn("word word word", said)
+        self.assertEqual(code, 1, said)
+        self.assertIn("before the answer was complete", said)
+        self.assertNotIn("all after", said)
+
+
 class Commands(ServerCase):
+    def test_another_program_on_the_port_is_named(self):
+        class Other(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Other) as server:
+            self.port = server.server_port
+            self.write_config(self.models)
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+            thread.start()
+            try:
+                for command in (["status"], ["gaming"], ["ask", "Hello?"]):
+                    with self.subTest(command=command):
+                        code, said = self.run_command(*command)
+                        expected = ("The server answered with status 501." if command[0] == "ask"
+                                    else f"What answers on port {self.port} is not Scuba Tank.")
+                        self.assertEqual((code, said.strip()), (1, expected))
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_ask_and_status(self):
         code, said = self.run_command("ask", "Hello?")
         self.assertEqual(code, 0, said)

@@ -1,6 +1,6 @@
 # Scuba Tank
 
-> A server on the owner's PC that shares one graphics card between local models and games. It loads a model at the first request, unloads it when idle, and takes it off the card when a game starts.
+> A server on the owner's PC that shares one graphics card between local models and games. It loads a model at the first request and unloads it when idle. In auto mode, it stops its engine when it detects a game.
 
 Address: http://127.0.0.1:18265 (the port is in tank.json). No key.
 

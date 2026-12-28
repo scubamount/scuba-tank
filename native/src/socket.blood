@@ -1,0 +1,319 @@
+// The address for clients: which requests come in, and how an answer looks.
+namespace tank
+
+/// A request that needs the caller: `GET /status`, or a POST for a model. `model` is its place in
+/// the config. The caller owns `fd` until it calls `reply`, `reject` or `close_client`.
+struct Request { fd: i32, path: str, body: Vec<u8>, model: u64 }
+
+@repr(C) struct Arrival { fd: i32 = 0, kind: i32 = 0 }
+
+extern service Net {
+    fn listen(port: u64, mut why: [u8]) -> u64 = "tank_net_listen";
+    fn free_port() -> u64 = "tank_net_free_port";
+    fn closing() -> i32 = "tank_net_closing";
+    fn poll(wait_ms: u64) -> i32 = "tank_net_poll";
+    fn next(mut arrival: Arrival, mut text: Buffer, mut body: Buffer) -> i32 = "tank_net_next";
+    fn expect(fd: i32, length: u64, path: [u8]) = "tank_net_expect";
+    fn send(fd: i32, data: [u8]) -> i32 = "tank_net_send";
+    fn backlog(fd: i32) -> u64 = "tank_net_backlog";
+    fn disconnected(fd: i32) -> i32 = "tank_net_disconnected";
+    fn finish(fd: i32) = "tank_net_finish";
+    fn stop() = "tank_net_stop";
+    fn date(mut to: [u8]) -> u64 = "tank_net_date";
+}
+
+// The kinds of an Arrival. socket.c has the same numbers.
+const HTTP_HEAD: i32 = 1
+const HTTP_BODY: i32 = 2
+const HTTP_CUT: i32 = 3
+const HTTP_TOO_LARGE: i32 = 4
+
+const HTTP_MOST: u64 = 67108864 // bytes in one request
+
+/// What engines with an OpenAI-style or Anthropic-style API answer.
+priv fn http_paths() -> Vec<str> {
+    ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/messages", "/v1/messages/count_tokens",
+     "/v1/responses"]
+}
+
+/// Opens the port, on this machine only. From here on, a request to end sets `closing`.
+fn listen_local(port: u64) needs { IO } fails { Problem } {
+    let why = Vec.filled<u8>(256, 0)
+    let n = Net.listen(port, mut why)
+    if n != 0 {
+        let reason = std.text.from_utf8_lossy(why.view_of()[0..n])
+        fail Problem { message: "Can not use port $port: $reason. Does Scuba Tank run already?" }
+    }
+}
+
+fn free_port() -> u64 needs { IO } { Net.free_port() }
+
+/// Whether somebody has asked this program to end.
+fn closing() -> bool needs { IO } { Net.closing() != 0 }
+
+/// Accepts no more clients. Answers that are on their way get up to a second.
+fn stop_listener() needs { IO } { Net.stop() }
+
+/// Waits at most `wait_ms` for a request that needs the caller, and answers all others itself.
+/// Returns early when the engine has news, a slow client has taken everything, or the program ends.
+fn receive(config: Config, wait_ms: u64) -> Option<Request> needs { IO } {
+    let end = now() + wait_ms.to_f64() / 1000.0
+    let last = false
+    while true {
+        let arrival = Arrival { fd: 0 }
+        let note = Buffer { data: 0 }
+        let body = Buffer { data: 0 }
+        if Net.next(mut arrival, mut note, mut body) != 0 {
+            let request = http_answer(config, arrival, mut note, mut body)
+            if request.is_some() { return move request }
+            continue
+        }
+        if last || closing() { break }
+        let left = end - now()
+        let ms: u64 = if left > 0.0 { (left * 1000.0).ceil().to_u64() } else { 0 }
+        last = Net.poll(ms) != 0 || left <= 0.0
+    }
+    .None
+}
+
+/// Sends a whole answer and closes. The caller does not wait for a slow client.
+fn reply(fd: i32, status: u64, kind: str, data: [u8]) needs { IO } {
+    if send(fd, http_head(status, kind, "Content-Length: ${data.len()}\r\n")) { let _ = send(fd, data) }
+    Net.finish(fd)
+}
+
+fn reject(fd: i32, r: Refusal) needs { IO } { reply(fd, r.status, "application/json", error_json(r)) }
+
+/// OpenAI clients read "error", Anthropic clients read "type" as well.
+fn error_json(r: Refusal) -> str {
+    let code = quote(r.code)
+    "{\"type\": \"error\", \"error\": {\"type\": $code, \"code\": $code, \"message\": ${quote(r.message)}}}"
+}
+
+/// Starts an answer whose end is the end of the connection.
+fn stream_head(fd: i32, status: u64, kind: str) needs { IO } { let _ = send(fd, http_head(status, kind, "")) }
+
+/// False when the client is gone. What a slow client does not take now is kept and sent by `receive`.
+fn send(fd: i32, data: [u8]) -> bool needs { IO } { Net.send(fd, data) != 0 }
+
+/// The bytes that a slow client has not taken yet. While there are some, read no more from the engine.
+fn backlog(fd: i32) -> u64 needs { IO } { Net.backlog(fd) }
+
+/// Closes when the client has got everything that was sent.
+fn close_client(fd: i32) needs { IO } { Net.finish(fd) }
+
+fn disconnected(fd: i32) -> bool needs { IO } { Net.disconnected(fd) != 0 }
+
+priv fn http_head(status: u64, kind: str, length: str) -> str needs { IO } {
+    let date = Vec.filled<u8>(64, 0)
+    let n = Net.date(mut date)
+    let day = std.text.from_utf8_lossy(date.view_of()[0..n])
+    // The usual client libraries then stop trying.
+    let retry = if status >= 500 { "x-should-retry: false\r\n" } else { "" }
+    "HTTP/1.1 $status ${http_reason(status)}\r\nDate: $day\r\nContent-Type: $kind\r\nConnection: close\r\n$length$retry\r\n"
+}
+
+priv fn http_reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+priv fn http_answer(config: Config, arrival: Arrival, mut note: Buffer, mut body: Buffer) -> Option<Request> needs { IO } {
+    try { http_take(config, arrival, mut note, mut body)? } catch {
+        why => {
+            reject(arrival.fd, why)
+            .None
+        }
+    }
+}
+
+priv fn http_take(config: Config, arrival: Arrival, mut note: Buffer, mut body: Buffer) -> Option<Request> needs { IO } fails { Refusal } {
+    let fd = arrival.fd
+    if arrival.kind == HTTP_HEAD {
+        let head = take(mut note)
+        return http_open(config, fd, head)?
+    }
+    if arrival.kind == HTTP_BODY {
+        let path = text(mut note)
+        let data = take(mut body)
+        let model = http_model(config, path, data)?
+        return .Some(Request { fd, path: move path, body: move data, model })
+    }
+    if arrival.kind == HTTP_TOO_LARGE {
+        fail Refusal { status: 431, code: "headers_too_large", message: "The headers of the request are too long." }
+    }
+    fail http_bad_body() // HTTP_CUT: the client has sent less than it said.
+}
+
+priv fn http_bad_head() -> Refusal {
+    Refusal { status: 400, code: "bad_request", message: "This is not an HTTP/1.1 request." }
+}
+
+priv fn http_bad_body() -> Refusal {
+    Refusal { status: 400, code: "bad_request", message: "The body must be a JSON object with a \"model\"." }
+}
+
+/// Decides on a request when its headers are here. A POST then waits for its body.
+priv fn http_open(config: Config, fd: i32, head: [u8]) -> Option<Request> needs { IO } fails { Refusal } {
+    let at: u64 = 0
+    let end = std.bytes.next_line(head, mut at)
+    let words = std.text.from_utf8_lossy(head[0..end]).split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { fail http_bad_head() }
+    let path = http_path(words[1])?
+    let headers = head[at..head.len()]
+    let host = http_header(headers, "host")?
+    let origin = http_header(headers, "origin")?
+    let length = http_header(headers, "content-length")?
+    let expects = http_header(headers, "expect")?
+
+    let get = words[0] == "GET"
+    if !get && words[0] != "POST" {
+        if words[0] != "HEAD" {
+            fail Refusal { status: 501, code: "unsupported_method", message: "Only GET and POST are possible here." }
+        }
+        reply(fd, 501, "application/json", "") // An answer to HEAD has no body.
+        return .None
+    }
+
+    // Only programs on this PC: a web page in a browser must not use the card.
+    let numeric = "127.0.0.1:${config.port}"
+    let named = "localhost:${config.port}"
+    if (host != numeric && host != named)
+        || (!origin.is_empty() && origin != "http://$numeric" && origin != "http://$named") {
+        fail Refusal { status: 403, code: "not_local", message: "Only programs on this PC may use this address." }
+    }
+
+    if get {
+        if path == "/status" { return .Some(Request { fd, path: move path, body: [], model: 0 }) }
+        if path != "/v1/models" {
+            fail Refusal { status: 404, code: "not_found", message: "There is /v1/models, /status and the usual POST addresses under /v1." }
+        }
+        let models = config.models.map { m => "{\"id\": ${quote(m.name)}, \"object\": \"model\", \"owned_by\": \"local\"}" }
+        reply(fd, 200, "application/json", "{\"object\": \"list\", \"data\": [${std.text.join(models, ", ")}]}")
+        return .None
+    }
+
+    let size = http_length(length)?
+    if std.text.eq_ignore_ascii_case(expects, "100-continue") { let _ = send(fd, "HTTP/1.1 100 Continue\r\n\r\n") }
+    Net.expect(fd, size, path)
+    .None
+}
+
+/// The path of a request line. Several slashes at its start count as one.
+priv fn http_path(given: str) -> str fails { Refusal } {
+    let size = given.len()
+    if size == 0 { fail http_bad_head() }
+    for i in 0..size {
+        let b = given.byte(i)
+        if b <= 32 || b >= 127 { fail http_bad_head() }
+    }
+    let start: u64 = 0
+    while start + 1 < size && given.byte(start) == 47 && given.byte(start + 1) == 47 { start += 1 }
+    given[start..size].clone()
+}
+
+/// The first header with this name, or "". Every line is checked.
+priv fn http_header(headers: [u8], name: str) -> str fails { Refusal } {
+    let found: Option<str> = .None
+    let at: u64 = 0
+    while at < headers.len() {
+        let start = at
+        let end = std.bytes.next_line(headers, mut at)
+        if end == start { break }
+        let line = headers[start..end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), 58)
+        if colon == 0 || colon == line.len() || line[0] <= 32 || line[colon - 1] <= 32 { fail http_bad_head() }
+        if found.is_none() && std.bytes.eq_ignore_ascii_case(line, 0, colon, name) {
+            found = .Some(std.text.from_utf8_lossy(std.bytes.trim_ascii(line[colon + 1..line.len()])))
+        }
+    }
+    found ?? ""
+}
+
+priv fn http_length(given: str) -> u64 fails { Refusal } {
+    let size: u64 = 0
+    let valid = !given.is_empty()
+    for i in 0..given.len() {
+        let b = given.byte(i)
+        if b < 48 || b > 57 { valid = false; break }
+        if size <= HTTP_MOST { size = size * 10 + (b - 48).to_u64() } // Above that, more digits change nothing.
+    }
+    if !valid { fail Refusal { status: 411, code: "length_required", message: "A request needs a Content-Length." } }
+    if size > HTTP_MOST {
+        fail Refusal { status: 413, code: "too_large", message: "A request may have at most $HTTP_MOST bytes." }
+    }
+    size
+}
+
+/// Which model a POST is for.
+priv fn http_model(config: Config, path: str, body: [u8]) -> u64 fails { Refusal } {
+    let paths = http_paths()
+    let route = path.split("?")
+    if !paths.contains(route[0]) {
+        fail Refusal { status: 404, code: "not_found", message: "Known addresses: ${std.text.join(paths, ", ")}" }
+    }
+    let asked = try { http_model_name(body)? } catch {
+        std.json.Bad { .. } => fail http_bad_body(),
+        _ => ?,
+    }
+    if asked is .Some(name) {
+        for i in 0..config.models.len() {
+            if config.models[i].name == name { return i }
+        }
+    }
+    fail Refusal { status: 404, code: "unknown_model", message: "Known models: ${std.text.join(names(config), ", ")}" }
+}
+
+/// The "model" of a body, without a copy of the rest. `.None` when it is not a text.
+priv fn http_model_name(body: [u8]) -> Option<str> fails { std.json.Bad, Refusal } {
+    // Some clients put a byte order mark in front.
+    let marked = body.len() >= 3 && body[0] == 239 && body[1] == 187 && body[2] == 191
+    let start = std.json.skip_ws(body, if marked { 3u64 } else { 0u64 })
+    let end = start
+    std.json.skip_value(body, mut end)?
+    if std.json.skip_ws(body, end) != body.len() || body[start] != 123 { fail http_bad_body() }
+    let members = std.json.Cursor.new(body[start..end])
+    let present = false
+    let name: Option<str> = .None
+    while true {
+        let .Some(member) = members.next_field()? else { break }
+        if !http_is_model(member.key_raw)? { continue }
+        present = true // When there are several, the last one counts, as it does for most engines.
+        name = if member.value.kind()? is .Str { .Some(member.value.as_str()?) } else { .None }
+    }
+    if !present { fail http_bad_body() }
+    name
+}
+
+/// Whether a raw key is "model", also when it is written with escapes.
+priv fn http_is_model(key: [u8]) -> bool fails { std.json.Bad } {
+    if std.bytes.find_byte(key, 0, key.len(), 92) == key.len() { return std.bytes.eq(key, "model") }
+    let quoted = std.bytes.Bytes.with_capacity(key.len() + 2)
+    quoted.push_byte(34)
+    quoted.push_bytes(key)
+    quoted.push_byte(34)
+    std.json.Cursor.new(quoted.view_of()).as_str()? == "model"
+}

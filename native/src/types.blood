@@ -1,0 +1,13 @@
+namespace tank
+
+struct Problem { message: str, exit: u8 = 1 }
+struct Refusal { code: str, message: str, status: u64 = 503 }
+struct Model { name: str, command: Vec<str>, ready: str }
+struct Config {
+    home: str, port: u64 = 18265, idle_seconds: f64 = 300.0, check_seconds: f64 = 1.0,
+    load_seconds: f64 = 300.0, max_waiting: f64 = 8.0, game_folders: Vec<str> = [],
+    game_programs: Vec<str> = [], not_games: Vec<str> = [], models: Vec<Model> = []
+}
+struct Command { name: str = "", engine: str = "", model: str = "", alias: str = "", text: str = "", extra: Vec<str> = [] }
+struct Card { name: str, used: u64, total: u64 }
+@repr(C) struct Buffer { data: u64 = 0, len: u64 = 0, cap: u64 = 0 }
