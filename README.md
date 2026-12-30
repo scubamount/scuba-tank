@@ -132,7 +132,7 @@ Close your games first, because the tests look for real ones. They need no netwo
 
 ## On a Mac, with Blood
 
-There is a second way to run the commands and the server. With Blood 0.0.23 and the command line tools of Xcode:
+There is a second way to run the commands and the server. With Blood 0.0.28 and the command line tools of Xcode:
 
 ```sh
 (cd native && blood build tank.main -o "$PWD/../scuba-tank")
@@ -142,7 +142,7 @@ There is a second way to run the commands and the server. With Blood 0.0.23 and 
 
 Put `tank.json` next to the program or set `SCUBA_TANK_HOME`. Stop the other server first. For Windows use the Python program above. It uses a job object so the engine ends even if the server is killed.
 
-On a Mac with an M4 Pro, the time in milliseconds was:
+On a Mac with an M4 Pro, the time in milliseconds with Blood 0.0.23 was:
 
 | What you wait for | Python 3.15.3 | Blood |
 | --- | ---: | ---: |

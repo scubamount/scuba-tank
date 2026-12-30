@@ -1,5 +1,6 @@
 Package {
     name: "tank",
+    toolchain: "0.0.28",
     ffi: Ffi {
         symbols: ["tank_*", "usleep", "getpid"],
         common: Link { c_sources: ["platform.c", "process.c", "socket.c", "transfer.c", "paths.c"], libs: ["curl"] }
