@@ -132,7 +132,7 @@ Close your games first, because the tests look for real ones. They need no netwo
 
 ## On a Mac, with Blood
 
-There is a second way to run the commands and the server. With Blood 0.0.28 and the command line tools of Xcode:
+There is a second way to run the commands and the server. With Blood 0.0.30 and the command line tools of Xcode:
 
 ```sh
 (cd native && blood build tank.main -o "$PWD/../scuba-tank")
